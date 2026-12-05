@@ -311,6 +311,20 @@ fn drop_children_from_menu_and_destroy(
         let descendants = child.items();
         let child_platform = child.platform();
         let mut child_ = child_platform.borrow_mut();
+
+        // The destruction of a gtk menu item destroys its submenu and the items in it, and the
+        // destruction of a widget drops its accelerator closures, so the submenus of the child
+        // remove the accelerators of their items before the menu items of the child are destroyed.
+        if child_.gtk_menus.is_some() {
+            if let Some(menus) = child_.gtk_menus.as_mut().unwrap().remove(&id) {
+                for (menu_id, menu) in menus {
+                    drop_children_from_menu_and_destroy(menu_id, &menu, &descendants);
+                    child_.accel_groups.remove(&menu_id);
+                    unsafe { menu.destroy() }
+                }
+            }
+        }
+
         {
             let mut menu_items = child_.gtk_menu_items.borrow_mut();
             if let Some(items) = menu_items.remove(&id) {
@@ -327,16 +341,6 @@ fn drop_children_from_menu_and_destroy(
         }
 
         child_.accel_groups.remove(&id);
-
-        if child_.gtk_menus.is_some() {
-            if let Some(menus) = child_.gtk_menus.as_mut().unwrap().remove(&id) {
-                for (menu_id, menu) in menus {
-                    drop_children_from_menu_and_destroy(menu_id, &menu, &descendants);
-                    child_.accel_groups.remove(&menu_id);
-                    unsafe { menu.destroy() }
-                }
-            }
-        }
     }
 }
 
@@ -1236,5 +1240,54 @@ fn show_about_dialog(metadata: &crate::AboutMetadata) {
     about.run();
     unsafe {
         about.destroy();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::accelerator::{Accelerator, Code, Modifiers};
+    use crate::{Menu, MenuItem, Submenu};
+    use gtk::{glib, prelude::*};
+    use std::sync::{Arc, Mutex};
+
+    // The removal of a menu bar from a window removes the accelerators of the items in its
+    // submenus while the items still hold them, so gtk warns about no missing accelerator.
+    #[test]
+    fn remove_for_gtk_window_removes_the_accelerators_of_submenu_items() {
+        gtk::init().expect("gtk needs a display");
+        // gtk logs its warnings as structured messages, which reach the log writer and no log
+        // handler; this is the only test of the process that sets the writer.
+        let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&warnings);
+        glib::log_set_writer_func(move |level, fields| {
+            let field = |key: &str| {
+                fields
+                    .iter()
+                    .find(|field| field.key() == key)
+                    .and_then(|field| field.value_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            if matches!(level, glib::LogLevel::Warning | glib::LogLevel::Critical)
+                && field("GLIB_DOMAIN") == "Gtk"
+            {
+                sink.lock().unwrap().push(field("MESSAGE"));
+            }
+            glib::log_writer_default(level, fields)
+        });
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        window.add(&container);
+        let item = MenuItem::new(
+            "Settings",
+            true,
+            Some(Accelerator::new(Modifiers::CONTROL, Code::Comma)),
+        );
+        let submenu = Submenu::with_items("File", true, &[&item]).unwrap();
+        let menu = Menu::with_items(&[&submenu]).unwrap();
+        menu.init_for_gtk_window(&window, Some(&container)).unwrap();
+        menu.remove_for_gtk_window(&window).unwrap();
+        assert_eq!(*warnings.lock().unwrap(), Vec::<String>::new());
+        unsafe { window.destroy() };
     }
 }
